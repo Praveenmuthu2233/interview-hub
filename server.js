@@ -284,6 +284,16 @@ function sanitizeListing(body) {
   }
   if (!listing.type) return { error: "Interview type must be online, offline, or walkin." };
   if (listing.applyLink && !cleanUrl(listing.applyLink)) return { error: "Apply link must be a valid HTTP or HTTPS URL." };
+  if (listing.applyLink) {
+    try {
+      const applyHost = new URL(listing.applyLink).hostname.toLowerCase();
+      if (["freshershunt.in", "www.freshershunt.in"].includes(applyHost)) {
+        return { error: "Use an official company application URL, not a third-party aggregator." };
+      }
+    } catch {
+      return { error: "Apply link must be a valid HTTP or HTTPS URL." };
+    }
+  }
   if (body.skills !== undefined && !Array.isArray(body.skills)) return { error: "Skills must be a list of text values." };
   if (
     body.categoryId !== null
@@ -418,6 +428,15 @@ function mapListing(row) {
       skills = [];
     }
   }
+  let applyLink = typeof row.apply_link === "string" ? row.apply_link : "";
+  try {
+    const url = new URL(applyLink);
+    if (["freshershunt.in", "www.freshershunt.in"].includes(url.hostname.toLowerCase())) {
+      applyLink = "";
+    }
+  } catch {
+    applyLink = "";
+  }
   return {
     id: row.id,
     company: row.company,
@@ -427,7 +446,7 @@ function mapListing(row) {
     location: row.location,
     experience: row.experience,
     salary: row.salary,
-    applyLink: row.apply_link,
+    applyLink,
     description: row.description,
     skills: Array.isArray(skills) ? skills : [],
     categoryId: row.category_id,
@@ -473,6 +492,37 @@ function signUserSession(response, userId) {
     maxAge: JWT_TTL_SECONDS * 1000
   });
 }
+
+app.post("/api/contact", checkSameOrigin, userAuthLimiter, async (request, response, next) => {
+  const name = text(request.body && request.body.name, 160);
+  const email = text(request.body && request.body.email, 254).toLowerCase();
+  const subject = text(request.body && request.body.subject, 160);
+  const message = text(request.body && request.body.message, 5000);
+  if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !message) {
+    response.status(400).json({ error: "Name, a valid email address, and message are required." });
+    return;
+  }
+  try {
+    await pool.execute(`
+      CREATE TABLE IF NOT EXISTS contact_messages (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        name VARCHAR(160) NOT NULL,
+        email VARCHAR(254) NOT NULL,
+        subject VARCHAR(160) NOT NULL DEFAULT '',
+        message TEXT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    await pool.execute(
+      "INSERT INTO contact_messages (name, email, subject, message) VALUES (?, ?, ?, ?)",
+      [name, email, subject, message]
+    );
+    response.status(201).json({ received: true });
+  } catch (error) {
+    next(error);
+  }
+});
 
 app.post("/api/user/register", checkSameOrigin, userAuthLimiter, async (request, response, next) => {
   const sanitized = sanitizeUser(request.body);
@@ -671,6 +721,46 @@ app.delete("/api/user/saved-listings/:id", checkSameOrigin, requireUser, async (
     next(error);
   }
 });
+
+async function ensureQuestionTables() {
+  try {
+    await pool.execute(`
+      CREATE TABLE IF NOT EXISTS categories (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+        name VARCHAR(120) NOT NULL,
+        slug VARCHAR(140) NOT NULL,
+        category_type ENUM('listing', 'question') NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        UNIQUE KEY uq_categories_type_slug (category_type, slug),
+        UNIQUE KEY uq_categories_type_name (category_type, name)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  } catch (error) {
+    console.warn("Question category table check failed:", error.message);
+  }
+  try {
+    await pool.execute(`
+      CREATE TABLE IF NOT EXISTS questions (
+        id CHAR(36) NOT NULL,
+        category_id BIGINT UNSIGNED NOT NULL,
+        question TEXT NOT NULL,
+        answer MEDIUMTEXT NOT NULL,
+        difficulty ENUM('beginner', 'intermediate', 'advanced') NOT NULL DEFAULT 'beginner',
+        is_published BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        KEY idx_questions_category_published (category_id, is_published),
+        CONSTRAINT fk_questions_category FOREIGN KEY (category_id) REFERENCES categories (id) ON DELETE RESTRICT
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  } catch (error) {
+    console.warn("Question table check failed:", error.message);
+  }
+}
+
+ensureQuestionTables().catch(() => {});
 
 async function ensureAdminTables() {
   try {
@@ -872,9 +962,10 @@ app.get("/api/questions", async (request, response, next) => {
       `SELECT COUNT(*) AS total FROM questions q WHERE ${where.join(" AND ")}`,
       values
     );
+    const offset = (page - 1) * pageSize;
     const [rows] = await pool.execute(
-      `${QUESTION_SELECT} WHERE ${where.join(" AND ")} ORDER BY q.created_at DESC LIMIT ? OFFSET ?`,
-      [...values, pageSize, (page - 1) * pageSize]
+      `${QUESTION_SELECT} WHERE ${where.join(" AND ")} ORDER BY q.created_at DESC LIMIT ${pageSize} OFFSET ${offset}`,
+      values
     );
     response.json({ questions: rows.map(mapQuestion), total: Number(countRows[0].total), page, pageSize });
   } catch (error) {
@@ -1482,8 +1573,49 @@ app.get(["/contact", "/contact.html"], (request, response) => {
   response.sendFile(path.join(ROOT, "contact.html"));
 });
 
-app.get(["/detail", "/detail.html"], (request, response) => {
-  response.sendFile(path.join(ROOT, "detail.html"));
+app.get(["/robots.txt"], (request, response) => {
+  response.type("text/plain").send("User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /admin\nDisallow: /dashboard\nDisallow: /user-login\nDisallow: /user-register\nDisallow: /api/\n\nSitemap: https://codeloopyt.site/sitemap.xml\n");
+});
+
+app.get(["/sitemap.xml"], (request, response) => {
+  const urls = [
+    "/",
+    "/about",
+    "/contact",
+    "/privacy",
+    "/terms",
+    "/disclaimer",
+    "/blog",
+    "/blog/hr-interview-questions",
+    "/blog/crack-technical-interview",
+    "/blog/fresher-resume-tips",
+    "/blog/java-interview-questions",
+    "/blog/walk-in-interview-tips",
+    "/blog/aptitude-test-tips"
+  ];
+  const entries = urls.map(url => `  <url><loc>https://codeloopyt.site${url}</loc></url>`).join("\n");
+  response.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`);
+});
+
+app.get(["/detail", "/detail.html"], async (request, response, next) => {
+  const listingId = typeof request.query.id === "string" ? request.query.id : "";
+  if (!isListingId(listingId)) {
+    response.status(404).sendFile(path.join(ROOT, "404.html"));
+    return;
+  }
+  try {
+    const [rows] = await pool.execute(
+      `${LISTING_SELECT} WHERE i.id = ? AND i.interview_date >= CURDATE() LIMIT 1`,
+      [listingId]
+    );
+    if (!rows.length) {
+      response.status(404).sendFile(path.join(ROOT, "404.html"));
+      return;
+    }
+    response.sendFile(path.join(ROOT, "detail.html"));
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.get(["/blog/hr-interview-questions", "/blog-hr-interview-questions.html"], (request, response) => {
@@ -1538,6 +1670,10 @@ app.use((request, response, next) => {
 app.use("/blog", express.static(ROOT, { dotfiles: "deny" }));
 app.use("/admin", express.static(ROOT, { dotfiles: "deny" }));
 app.use(express.static(ROOT, { dotfiles: "deny", index: "index.html" }));
+
+app.use((request, response) => {
+  response.status(404).sendFile(path.join(ROOT, "404.html"));
+});
 
 app.use((error, request, response, next) => {
   console.error("Request failed:", error);
