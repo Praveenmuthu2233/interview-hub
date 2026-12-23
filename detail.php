@@ -11,6 +11,10 @@ $listing = null;
 $relatedListings = [];
 $qp = getListingQueryParts($pdo);
 
+if (!$id) {
+    http_response_code(404);
+}
+
 if ($id) {
     try {
         $stmt = $pdo->prepare("
@@ -47,7 +51,11 @@ function formatDetailDate($dateStr) {
     return $time ? date('j F Y', $time) : $dateStr;
 }
 
-$pageTitle = $listing ? htmlspecialchars($listing['role'] . ' at ' . $listing['company'] . ' – Codeloop') : 'Interview Details – Codeloop';
+if (!$listing) {
+    http_response_code(404);
+}
+
+$pageTitle = $listing ? htmlspecialchars($listing['role'] . ' at ' . $listing['company'] . ' – Codeloop') : 'Job Listing Not Found – Codeloop';
 ?>
 <!DOCTYPE html>
 <html lang="en">
